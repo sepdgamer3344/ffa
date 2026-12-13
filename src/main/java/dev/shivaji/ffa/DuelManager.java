@@ -2,6 +2,7 @@ package dev.shivaji.ffa;
 
 import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
+import org.bukkit.ChunkSnapshot;
 import org.bukkit.GameMode;
 import org.bukkit.GameRule;
 import org.bukkit.Location;
@@ -52,7 +53,6 @@ public final class DuelManager {
     private final List<QueueGroup> queue = new ArrayList<>();
     private final Queue<Long> freeInstances = new ConcurrentLinkedQueue<>();
     private final Map<UUID,Location[]> selections=new HashMap<>();
-    private final Map<String,BukkitTask> captures=new HashMap<>();
     private final Map<String,Closeable> captureStreams=new HashMap<>();
     private String cachedTemplateName;
     private byte[] cachedTemplate;
@@ -135,7 +135,7 @@ public final class DuelManager {
         String key = FFAPlugin.key(name);
         if (!name.matches("[A-Za-z0-9_-]{1,32}"))
             throw new IllegalArgumentException("Arena names may contain letters, numbers, _ and - (up to 32 characters).");
-        if (captures.containsKey(key)) throw new IllegalArgumentException("A duel arena capture is already running.");
+        if (captureStreams.containsKey(key)) throw new IllegalArgumentException("A duel arena capture is already running.");
         Location[] points = selections.get(requester.getUniqueId());
         if (points == null || points[0] == null || points[1] == null || !points[0].getWorld().equals(points[1].getWorld()))
             throw new IllegalArgumentException("Select both corners in one world with /dueladmin wand.");
@@ -156,11 +156,10 @@ public final class DuelManager {
         TemplateBounds bounds = new TemplateBounds(2, world.getName(), minX, minY, minZ, maxX, maxY, maxZ, volume);
         CaptureJob job = new CaptureJob(key, name, world, bounds, requester);
         captureStreams.put(key, job.out);
-        job.task = Bukkit.getScheduler().runTaskTimer(plugin, job, 1L, 1L);
-        captures.put(key, job.task);
+        job.begin();
         return true;
     }
-    public void deleteArena(String name){String k=FFAPlugin.key(name);BukkitTask task=captures.remove(k);if(task!=null)task.cancel();Closeable stream=captureStreams.remove(k);if(stream!=null)try{stream.close();}catch(IOException ignored){}config.set(k,null);arenaProperties.set(k,null);for(String kit:getKitNames())if(kitBindings.getString(kit,"").equalsIgnoreCase(k))kitBindings.set(kit,null);saveArenaProperties();saveKitBindings();try{Files.deleteIfExists(snapshotFile(k).toPath());Files.deleteIfExists(new File(snapshotFile(k).getPath()+".tmp").toPath());}catch(IOException ex){plugin.getLogger().warning("Could not delete duel template: "+ex.getMessage());}save();invalidateSnapshot(k);}
+    public void deleteArena(String name){String k=FFAPlugin.key(name);Closeable stream=captureStreams.remove(k);if(stream!=null)try{stream.close();}catch(IOException ignored){}config.set(k,null);arenaProperties.set(k,null);for(String kit:getKitNames())if(kitBindings.getString(kit,"").equalsIgnoreCase(k))kitBindings.set(kit,null);saveArenaProperties();saveKitBindings();try{Files.deleteIfExists(snapshotFile(k).toPath());Files.deleteIfExists(new File(snapshotFile(k).getPath()+".tmp").toPath());}catch(IOException ex){plugin.getLogger().warning("Could not delete duel template: "+ex.getMessage());}save();invalidateSnapshot(k);}
     public void invalidateSnapshot(String arena){if(Objects.equals(cachedTemplateName,FFAPlugin.key(arena))){cachedTemplateName=null;cachedTemplate=null;}}
     public void setSpawn(String arena,int side,Location loc){
         if(loc==null||loc.getWorld()==null||side<1||side>2)throw new IllegalArgumentException("Set side 1 or 2 in a loaded world.");
@@ -181,7 +180,7 @@ public final class DuelManager {
     private Location spawn(String arena,int side){String path=FFAPlugin.key(arena)+".spawn"+side+".";World w=Bukkit.getWorld(config.getString(path+"world",""));if(w==null||!config.contains(path+"x"))return null;return new Location(w,config.getDouble(path+"x"),config.getDouble(path+"y"),config.getDouble(path+"z"),(float)config.getDouble(path+"yaw"),(float)config.getDouble(path+"pitch"));}
     public boolean inDuel(Player p){return p!=null&&matches.containsKey(p.getUniqueId());}
     public void updateScoreboardFor(Player p){Match match=matches.get(p.getUniqueId());if(match!=null)updateScoreboard(p,match);}
-    public void shutdown(){Set<Match> active=new HashSet<>(matches.values());for(Match match:active)finish(match,null);for(BukkitTask task:captures.values())task.cancel();for(Closeable stream:captureStreams.values())try{stream.close();}catch(IOException ignored){}for(String key:captures.keySet())try{Files.deleteIfExists(new File(snapshotFile(key).getPath()+".tmp").toPath());}catch(IOException ignored){}}
+    public void shutdown(){Set<Match> active=new HashSet<>(matches.values());for(Match match:active)finish(match,null);for(Closeable stream:captureStreams.values())try{stream.close();}catch(IOException ignored){}for(String key:captureStreams.keySet())try{Files.deleteIfExists(new File(snapshotFile(key).getPath()+".tmp").toPath());}catch(IOException ignored){}}
     public boolean isQueued(Player p){return p!=null&&queued.containsKey(p.getUniqueId());}
     public boolean isQueued(Player p,boolean partyMode){if(p==null)return false;String groupId=queued.get(p.getUniqueId());return queue.stream().anyMatch(group->Objects.equals(group.id,groupId)&&group.party==partyMode);}
     public int maxPartySize(Player player){int configured=config.getInt("settings.party-max-size",MAX_PARTY_SIZE);int cap=configured<=0?MAX_PARTY_SIZE:Math.min(configured,MAX_PARTY_SIZE),permitted=0;if(player!=null)for(int size=2;size<=MAX_PARTY_SIZE;size++)if(player.hasPermission("duel.party.limit."+size))permitted=size;return permitted>0?Math.min(cap,permitted):cap;}
@@ -270,17 +269,15 @@ public final class DuelManager {
         if(two==null)notify(one,"§ePreparing your party free-for-all arena copy #"+id+"...");else notify(one,two,"§ePreparing isolated arena copy #"+id+"...");for(UUID uuid:participants){Player joining=Bukkit.getPlayer(uuid);if(joining!=null)joining.sendTitle("§eJoining...","§7Preparing your arena",0,40,10);}
         try{new CopyJob(match,template).begin();}catch(Exception ex){finish(match,null);plugin.getLogger().warning("Could not begin duel arena copy: "+ex.getMessage());}
     }
-    private final class CaptureJob implements Runnable {
+    private final class CaptureJob {
         final String key, name;
         final World world;
         final TemplateBounds bounds;
-        final TemplateCursor cursor;
         final Player requester;
         final File target, temp;
         final DataOutputStream out;
-        BukkitTask task;
-        private long captured, runLength;
-        private String runState;
+        private long runLength;
+        private BlockData runState;
 
         CaptureJob(String key, String name, World world, TemplateBounds bounds, Player requester) throws IOException {
             this.key = key;
@@ -288,7 +285,6 @@ public final class DuelManager {
             this.world = world;
             this.bounds = bounds;
             this.requester = requester;
-            cursor = new TemplateCursor(bounds);
             target = snapshotFile(key);
             temp = new File(target.getPath() + ".tmp");
             out = new DataOutputStream(new FastGzip(new FileOutputStream(temp)));
@@ -301,32 +297,45 @@ public final class DuelManager {
             }
         }
 
-        @Override
-        public void run() {
-            long started = System.nanoTime();
+        void begin() {
+            int minChunkX = bounds.minX() >> 4, minChunkZ = bounds.minZ() >> 4;
+            List<CompletableFuture<Chunk>> loads = new ArrayList<>();
+            for (int cx = minChunkX; cx <= bounds.maxX() >> 4; cx++)
+                for (int cz = minChunkZ; cz <= bounds.maxZ() >> 4; cz++)
+                    loads.add(world.getChunkAtAsync(cx, cz));
+            CompletableFuture.allOf(loads.toArray(CompletableFuture[]::new)).whenComplete((ignored, error) -> Bukkit.getScheduler().runTask(plugin, () -> {
+                if (error != null) {
+                    failed(new IOException("could not load selection chunks", error));
+                    return;
+                }
+                if (captureStreams.get(key) != out) return;
+                ChunkSnapshot[][] chunks = new ChunkSnapshot[(bounds.maxX() >> 4) - minChunkX + 1][(bounds.maxZ() >> 4) - minChunkZ + 1];
+                for (CompletableFuture<Chunk> load : loads) {
+                    Chunk chunk = load.join();
+                    chunks[chunk.getX() - minChunkX][chunk.getZ() - minChunkZ] = chunk.getChunkSnapshot(false, false, false);
+                }
+                Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> write(chunks, minChunkX, minChunkZ));
+            }));
+        }
+
+        private void write(ChunkSnapshot[][] chunks, int minChunkX, int minChunkZ) {
             try {
-                long deadline = arenaWorkDeadline(COPY_BUDGET_NANOS);
-                for (int budget = BLOCKS_PER_TICK; budget > 0 && captured < bounds.volume() && System.nanoTime() < deadline; budget--) {
-                    append(world.getBlockAt(cursor.x, cursor.y, cursor.z).getBlockData().getAsString());
+                TemplateCursor cursor = new TemplateCursor(bounds);
+                for (long i = 0; i < bounds.volume(); i++) {
+                    ChunkSnapshot chunk = chunks[(cursor.x >> 4) - minChunkX][(cursor.z >> 4) - minChunkZ];
+                    append(chunk.getBlockData(cursor.x & 15, cursor.y, cursor.z & 15));
                     cursor.advance();
-                    captured++;
                 }
-                if (captured == bounds.volume()) {
-                    writeRun();
-                    out.close();
-                    Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                    stop();
-                    saved();
-                }
+                writeRun();
+                out.close();
+                Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                Bukkit.getScheduler().runTask(plugin, this::saved);
             } catch (Exception ex) {
-                stop();
-                failed(ex);
-            } finally {
-                recordArenaWork(started);
+                Bukkit.getScheduler().runTask(plugin, () -> failed(ex));
             }
         }
 
-        private void append(String state) throws IOException {
+        private void append(BlockData state) throws IOException {
             if (state.equals(runState)) {
                 runLength++;
                 return;
@@ -339,16 +348,18 @@ public final class DuelManager {
         private void writeRun() throws IOException {
             if (runLength == 0) return;
             out.writeLong(runLength);
-            out.writeUTF(runState);
-        }
-
-        private void stop() {
-            captureStreams.remove(key);
-            BukkitTask current = captures.remove(key);
-            if (current != null) current.cancel();
+            out.writeUTF(runState.getAsString());
         }
 
         private void saved() {
+            if (!captureStreams.remove(key, out)) {
+                // The arena was deleted while we were writing it.
+                try {
+                    Files.deleteIfExists(target.toPath());
+                } catch (IOException ignored) {
+                }
+                return;
+            }
             config.set(key + ".name", name);
             config.set(key + ".world", world.getName());
             config.set(key + ".spawn1", null);
@@ -360,11 +371,13 @@ public final class DuelManager {
         }
 
         private void failed(Exception ex) {
+            boolean deleted = !captureStreams.remove(key, out);
             closeQuietly(out);
             try {
                 Files.deleteIfExists(temp.toPath());
             } catch (IOException ignored) {
             }
+            if (deleted) return;
             plugin.getLogger().warning("Duel arena capture failed for " + key + ": " + ex.getMessage());
             if (requester.isOnline()) requester.sendMessage("§cDuel arena capture failed: " + ex.getMessage());
         }
