@@ -33,7 +33,7 @@ public final class DuelAdminCommand implements CommandExecutor, TabCompleter {
             case "create" -> {
                 if (!(sender instanceof Player p)) { sender.sendMessage("Players only."); break; }
                 if (args.length < 2 || !validName(args[1])) { sender.sendMessage("§cUsage: /dueladmin create <name>"); break; }
-                try { plugin.duels().createArena(args[1], p); p.sendMessage("§eCapturing duel template §f" + args[1] + "§e in small tick batches."); }
+                try { plugin.duels().createArena(args[1], p); p.sendMessage("§eCapturing duel template §f" + args[1] + "§e in the background."); }
                 catch (IOException | IllegalArgumentException ex) { p.sendMessage("§cCould not start duel template capture: " + ex.getMessage()); }
             }
             case "delete" -> {

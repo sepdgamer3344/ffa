@@ -1,6 +1,8 @@
 package dev.shivaji.ffa;
 
 import org.bukkit.Bukkit;
+import org.bukkit.Chunk;
+import org.bukkit.ChunkSnapshot;
 import org.bukkit.GameMode;
 import org.bukkit.GameRule;
 import org.bukkit.Location;
@@ -9,6 +11,7 @@ import org.bukkit.NamespacedKey;
 import org.bukkit.World;
 import org.bukkit.WorldCreator;
 import org.bukkit.WorldType;
+import org.bukkit.block.Block;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
@@ -21,7 +24,9 @@ import org.bukkit.scheduler.BukkitTask;
 
 import java.io.*;
 import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.zip.Deflater;
 import java.util.zip.GZIPInputStream;
@@ -30,10 +35,10 @@ import java.util.zip.GZIPOutputStream;
 /** Isolated 1v1 duels and party free-for-all matches with streamed arena instancing. */
 public final class DuelManager {
     private static final int MAX_PARTY_SIZE = 20;
-    private static final int BLOCKS_PER_TICK = 12000;
-    private static final long COPY_BUDGET_NANOS = 5_000_000L;
+    private static final int BLOCKS_PER_TICK = 500_000;
+    private static final long COPY_BUDGET_NANOS = 12_000_000L;
     /** Shared cap for all duel template copies/resets in one server tick. */
-    private static final long GLOBAL_ARENA_WORK_BUDGET_NANOS = 8_000_000L;
+    private static final long GLOBAL_ARENA_WORK_BUDGET_NANOS = 18_000_000L;
     private static final int GRID_STEP = 8192;
     private final FFAPlugin plugin;
     private final YamlConfiguration config;
@@ -48,7 +53,6 @@ public final class DuelManager {
     private final List<QueueGroup> queue = new ArrayList<>();
     private final Queue<Long> freeInstances = new ConcurrentLinkedQueue<>();
     private final Map<UUID,Location[]> selections=new HashMap<>();
-    private final Map<String,BukkitTask> captures=new HashMap<>();
     private final Map<String,Closeable> captureStreams=new HashMap<>();
     private String cachedTemplateName;
     private byte[] cachedTemplate;
@@ -127,20 +131,56 @@ public final class DuelManager {
     public ItemStack createWand(){ItemStack item=FFAPlugin.named(Material.GOLDEN_AXE,"§dDuel Region Wand","§7Left-click: first corner","§7Right-click: second corner");var meta=item.getItemMeta();meta.getPersistentDataContainer().set(new NamespacedKey(plugin,"duel_region_wand"),PersistentDataType.BYTE,(byte)1);item.setItemMeta(meta);return item;}
     public boolean isWand(ItemStack item){return item!=null&&item.hasItemMeta()&&item.getItemMeta().getPersistentDataContainer().has(new NamespacedKey(plugin,"duel_region_wand"),PersistentDataType.BYTE);}
     public boolean setSelection(Player p,int side,Location location){if(p==null||location==null||location.getWorld()==null||(side!=1&&side!=2))return false;Location[] points=selections.computeIfAbsent(p.getUniqueId(),u->new Location[2]);points[side-1]=location.clone();return true;}
-    public boolean createArena(String name,Player requester)throws IOException{String k=FFAPlugin.key(name);if(!name.matches("[A-Za-z0-9_-]{1,32}"))throw new IllegalArgumentException("Arena names may contain letters, numbers, _ and - (up to 32 characters).");if(captures.containsKey(k))throw new IllegalArgumentException("A duel arena capture is already running.");Location[] points=selections.get(requester.getUniqueId());if(points==null||points[0]==null||points[1]==null||!points[0].getWorld().equals(points[1].getWorld()))throw new IllegalArgumentException("Select both corners in one world with /dueladmin wand.");World world=points[0].getWorld();int minX=Math.min(points[0].getBlockX(),points[1].getBlockX()),maxX=Math.max(points[0].getBlockX(),points[1].getBlockX()),minY=Math.min(points[0].getBlockY(),points[1].getBlockY()),maxY=Math.max(points[0].getBlockY(),points[1].getBlockY()),minZ=Math.min(points[0].getBlockZ(),points[1].getBlockZ()),maxZ=Math.max(points[0].getBlockZ(),points[1].getBlockZ());if(minY<world.getMinHeight()||maxY>=world.getMaxHeight())throw new IllegalArgumentException("Selection is outside the world's build height.");long volume;try{volume=Math.multiplyExact(Math.multiplyExact((long)maxX-minX+1,(long)maxY-minY+1),(long)maxZ-minZ+1);}catch(ArithmeticException ex){throw new IllegalArgumentException("Selection is too large.");}File target=snapshotFile(k),temp=new File(target.getPath()+".tmp");DataOutputStream out=new DataOutputStream(new FastGzip(new FileOutputStream(temp)));try{out.writeInt(2);out.writeUTF(world.getName());out.writeInt(minX);out.writeInt(minY);out.writeInt(minZ);out.writeInt(maxX);out.writeInt(maxY);out.writeInt(maxZ);out.writeLong(volume);}catch(IOException ex){out.close();Files.deleteIfExists(temp.toPath());throw ex;}CaptureJob job=new CaptureJob(k,name,world,minX,minY,minZ,maxX,maxY,maxZ,volume,temp,target,out,requester);captureStreams.put(k,out);BukkitTask task=Bukkit.getScheduler().runTaskTimer(plugin,job,1L,1L);captures.put(k,task);job.task=task;return true;}
-    public void deleteArena(String name){String k=FFAPlugin.key(name);BukkitTask task=captures.remove(k);if(task!=null)task.cancel();Closeable stream=captureStreams.remove(k);if(stream!=null)try{stream.close();}catch(IOException ignored){}config.set(k,null);arenaProperties.set(k,null);for(String kit:getKitNames())if(kitBindings.getString(kit,"").equalsIgnoreCase(k))kitBindings.set(kit,null);saveArenaProperties();saveKitBindings();try{Files.deleteIfExists(snapshotFile(k).toPath());Files.deleteIfExists(new File(snapshotFile(k).getPath()+".tmp").toPath());}catch(IOException ex){plugin.getLogger().warning("Could not delete duel template: "+ex.getMessage());}save();invalidateSnapshot(k);}
+    public boolean createArena(String name, Player requester) throws IOException {
+        String key = FFAPlugin.key(name);
+        if (!name.matches("[A-Za-z0-9_-]{1,32}"))
+            throw new IllegalArgumentException("Arena names may contain letters, numbers, _ and - (up to 32 characters).");
+        if (captureStreams.containsKey(key)) throw new IllegalArgumentException("A duel arena capture is already running.");
+        Location[] points = selections.get(requester.getUniqueId());
+        if (points == null || points[0] == null || points[1] == null || !points[0].getWorld().equals(points[1].getWorld()))
+            throw new IllegalArgumentException("Select both corners in one world with /dueladmin wand.");
+
+        World world = points[0].getWorld();
+        int minX = Math.min(points[0].getBlockX(), points[1].getBlockX()), maxX = Math.max(points[0].getBlockX(), points[1].getBlockX());
+        int minY = Math.min(points[0].getBlockY(), points[1].getBlockY()), maxY = Math.max(points[0].getBlockY(), points[1].getBlockY());
+        int minZ = Math.min(points[0].getBlockZ(), points[1].getBlockZ()), maxZ = Math.max(points[0].getBlockZ(), points[1].getBlockZ());
+        if (minY < world.getMinHeight() || maxY >= world.getMaxHeight())
+            throw new IllegalArgumentException("Selection is outside the world's build height.");
+        long volume;
+        try {
+            volume = Math.multiplyExact(Math.multiplyExact((long) maxX - minX + 1, (long) maxY - minY + 1), (long) maxZ - minZ + 1);
+        } catch (ArithmeticException ex) {
+            throw new IllegalArgumentException("Selection is too large.");
+        }
+
+        TemplateBounds bounds = new TemplateBounds(2, world.getName(), minX, minY, minZ, maxX, maxY, maxZ, volume);
+        CaptureJob job = new CaptureJob(key, name, world, bounds, requester);
+        captureStreams.put(key, job.out);
+        job.begin();
+        return true;
+    }
+    public void deleteArena(String name){String k=FFAPlugin.key(name);Closeable stream=captureStreams.remove(k);if(stream!=null)try{stream.close();}catch(IOException ignored){}config.set(k,null);arenaProperties.set(k,null);for(String kit:getKitNames())if(kitBindings.getString(kit,"").equalsIgnoreCase(k))kitBindings.set(kit,null);saveArenaProperties();saveKitBindings();try{Files.deleteIfExists(snapshotFile(k).toPath());Files.deleteIfExists(new File(snapshotFile(k).getPath()+".tmp").toPath());}catch(IOException ex){plugin.getLogger().warning("Could not delete duel template: "+ex.getMessage());}save();invalidateSnapshot(k);}
     public void invalidateSnapshot(String arena){if(Objects.equals(cachedTemplateName,FFAPlugin.key(arena))){cachedTemplateName=null;cachedTemplate=null;}}
     public void setSpawn(String arena,int side,Location loc){
         if(loc==null||loc.getWorld()==null||side<1||side>2)throw new IllegalArgumentException("Set side 1 or 2 in a loaded world.");
         File snapshot=snapshotFile(arena);if(!snapshot.isFile())throw new IllegalArgumentException("Create the duel arena template first with /dueladmin create "+arena+".");
-        try(DataInputStream in=new DataInputStream(new GZIPInputStream(new FileInputStream(snapshot)))){int version=in.readInt();if(version!=1&&version!=2)throw new IOException("Unsupported snapshot version");String worldName=in.readUTF();int minX=in.readInt(),minY=in.readInt(),minZ=in.readInt(),maxX=in.readInt(),maxY=in.readInt(),maxZ=in.readInt();if(!loc.getWorld().getName().equals(worldName))throw new IllegalArgumentException("Duel spawns must be in template world "+worldName+".");if(loc.getBlockX()<minX||loc.getBlockX()>maxX||loc.getBlockY()<minY||loc.getBlockY()>maxY||loc.getBlockZ()<minZ||loc.getBlockZ()>maxZ)throw new IllegalArgumentException("Duel spawn must be inside the region captured by /dueladmin create.");}catch(IOException ex){throw new IllegalArgumentException("Could not read duel arena snapshot: "+ex.getMessage(),ex);}
+        TemplateBounds bounds;
+        try (TemplateReader reader = new TemplateReader(snapshot)) {
+            bounds = reader.bounds;
+        } catch (IOException ex) {
+            throw new IllegalArgumentException("Could not read duel arena snapshot: " + ex.getMessage(), ex);
+        }
+        if (!loc.getWorld().getName().equals(bounds.worldName()))
+            throw new IllegalArgumentException("Duel spawns must be in template world " + bounds.worldName() + ".");
+        if (!bounds.contains(loc.getBlockX(), loc.getBlockY(), loc.getBlockZ()))
+            throw new IllegalArgumentException("Duel spawn must be inside the region captured by /dueladmin create.");
         String path=FFAPlugin.key(arena)+".spawn"+side+".";
         config.set(path+"world",loc.getWorld().getName());config.set(path+"x",loc.getX());config.set(path+"y",loc.getY());config.set(path+"z",loc.getZ());config.set(path+"yaw",loc.getYaw());config.set(path+"pitch",loc.getPitch());save();
     }
     private Location spawn(String arena,int side){String path=FFAPlugin.key(arena)+".spawn"+side+".";World w=Bukkit.getWorld(config.getString(path+"world",""));if(w==null||!config.contains(path+"x"))return null;return new Location(w,config.getDouble(path+"x"),config.getDouble(path+"y"),config.getDouble(path+"z"),(float)config.getDouble(path+"yaw"),(float)config.getDouble(path+"pitch"));}
     public boolean inDuel(Player p){return p!=null&&matches.containsKey(p.getUniqueId());}
     public void updateScoreboardFor(Player p){Match match=matches.get(p.getUniqueId());if(match!=null)updateScoreboard(p,match);}
-    public void shutdown(){Set<Match> active=new HashSet<>(matches.values());for(Match match:active)finish(match,null);for(BukkitTask task:captures.values())task.cancel();for(Closeable stream:captureStreams.values())try{stream.close();}catch(IOException ignored){}for(String key:captures.keySet())try{Files.deleteIfExists(new File(snapshotFile(key).getPath()+".tmp").toPath());}catch(IOException ignored){}}
+    public void shutdown(){Set<Match> active=new HashSet<>(matches.values());for(Match match:active)finish(match,null);for(Closeable stream:captureStreams.values())try{stream.close();}catch(IOException ignored){}for(String key:captureStreams.keySet())try{Files.deleteIfExists(new File(snapshotFile(key).getPath()+".tmp").toPath());}catch(IOException ignored){}}
     public boolean isQueued(Player p){return p!=null&&queued.containsKey(p.getUniqueId());}
     public boolean isQueued(Player p,boolean partyMode){if(p==null)return false;String groupId=queued.get(p.getUniqueId());return queue.stream().anyMatch(group->Objects.equals(group.id,groupId)&&group.party==partyMode);}
     public int maxPartySize(Player player){int configured=config.getInt("settings.party-max-size",MAX_PARTY_SIZE);int cap=configured<=0?MAX_PARTY_SIZE:Math.min(configured,MAX_PARTY_SIZE),permitted=0;if(player!=null)for(int size=2;size<=MAX_PARTY_SIZE;size++)if(player.hasPermission("duel.party.limit."+size))permitted=size;return permitted>0?Math.min(cap,permitted):cap;}
@@ -227,15 +267,227 @@ public final class DuelManager {
         long id=nextMatch++;File template=snapshotFile(FFAPlugin.key(one.arena));if(!template.isFile()){String error="Duel template file is missing.";if(two==null)notify(one,"§cDuel template load failed: "+error);else notify(one,two,"§cDuel template load failed: "+error);return;}
         final Match match=new Match(id,one,two,partyFfa);List<UUID> participants=two==null?one.players:concat(one.players,two.players);for(UUID uuid:participants){matches.put(uuid,match);Player p=Bukkit.getPlayer(uuid);if(p!=null){savedStates.put(uuid,new PlayerState(p));sendToWaitingSpawn(p);}}
         if(two==null)notify(one,"§ePreparing your party free-for-all arena copy #"+id+"...");else notify(one,two,"§ePreparing isolated arena copy #"+id+"...");for(UUID uuid:participants){Player joining=Bukkit.getPlayer(uuid);if(joining!=null)joining.sendTitle("§eJoining...","§7Preparing your arena",0,40,10);}
-        try{match.copyTask=Bukkit.getScheduler().runTaskTimer(plugin,new CopyJob(match,template),1L,1L);}catch(Exception ex){finish(match,null);plugin.getLogger().warning("Could not begin duel arena copy: "+ex.getMessage());}
+        try{new CopyJob(match,template).begin();}catch(Exception ex){finish(match,null);plugin.getLogger().warning("Could not begin duel arena copy: "+ex.getMessage());}
     }
-    private final class CaptureJob implements Runnable{
-        final String key,name;final World world;final int minX,minY,minZ,maxX,maxY,maxZ;final long total;final File temp,target;final DataOutputStream out;final Player requester;int x,y,z;long processed,runLength;String previous;BukkitTask task;
-        CaptureJob(String key,String name,World world,int minX,int minY,int minZ,int maxX,int maxY,int maxZ,long total,File temp,File target,DataOutputStream out,Player requester){this.key=key;this.name=name;this.world=world;this.minX=minX;this.minY=minY;this.minZ=minZ;this.maxX=maxX;this.maxY=maxY;this.maxZ=maxZ;this.total=total;this.temp=temp;this.target=target;this.out=out;this.requester=requester;x=minX;y=minY;z=minZ;}
-        public void run(){long started=System.nanoTime();try{long deadline=arenaWorkDeadline(COPY_BUDGET_NANOS);int budget=BLOCKS_PER_TICK;while(budget-->0&&processed<total&&System.nanoTime()<deadline){String state=world.getBlockAt(x,y,z).getBlockData().getAsString();if(state.equals(previous))runLength++;else{writeRun();previous=state;runLength=1;}processed++;advance();}if(processed==total){writeRun();out.close();Files.move(temp.toPath(),target.toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING);captureStreams.remove(key);config.set(key+".name",name);config.set(key+".world",world.getName());config.set(key+".spawn1",null);config.set(key+".spawn2",null);save();invalidateSnapshot(key);finish();if(requester.isOnline())requester.sendMessage("§aDuel arena template saved: §f"+name+" §7("+total+" blocks). Set both duel spawns again with /dueladmin spawn.");}}catch(Exception ex){try{out.close();}catch(IOException ignored){}captureStreams.remove(key);try{Files.deleteIfExists(temp.toPath());}catch(IOException ignored){}finish();plugin.getLogger().warning("Duel arena capture failed for "+key+": "+ex.getMessage());if(requester.isOnline())requester.sendMessage("§cDuel arena capture failed: "+ex.getMessage());}finally{recordArenaWork(started);}}
-        private void writeRun()throws IOException{if(runLength>0){out.writeLong(runLength);out.writeUTF(previous);}}
-        private void advance(){if(z<maxZ)z++;else{z=minZ;if(x<maxX)x++;else{x=minX;y++;}}}
-        private void finish(){BukkitTask current=captures.remove(key);if(current!=null)current.cancel();}
+    private final class CaptureJob {
+        final String key, name;
+        final World world;
+        final TemplateBounds bounds;
+        final Player requester;
+        final File target, temp;
+        final DataOutputStream out;
+        private long runLength;
+        private BlockData runState;
+
+        CaptureJob(String key, String name, World world, TemplateBounds bounds, Player requester) throws IOException {
+            this.key = key;
+            this.name = name;
+            this.world = world;
+            this.bounds = bounds;
+            this.requester = requester;
+            target = snapshotFile(key);
+            temp = new File(target.getPath() + ".tmp");
+            out = new DataOutputStream(new FastGzip(new FileOutputStream(temp)));
+            try {
+                bounds.write(out);
+            } catch (IOException ex) {
+                closeQuietly(out);
+                Files.deleteIfExists(temp.toPath());
+                throw ex;
+            }
+        }
+
+        void begin() {
+            int minChunkX = bounds.minX() >> 4, minChunkZ = bounds.minZ() >> 4;
+            List<CompletableFuture<Chunk>> loads = new ArrayList<>();
+            for (int cx = minChunkX; cx <= bounds.maxX() >> 4; cx++)
+                for (int cz = minChunkZ; cz <= bounds.maxZ() >> 4; cz++)
+                    loads.add(world.getChunkAtAsync(cx, cz));
+            CompletableFuture.allOf(loads.toArray(CompletableFuture[]::new)).whenComplete((ignored, error) -> Bukkit.getScheduler().runTask(plugin, () -> {
+                if (error != null) {
+                    failed(new IOException("could not load selection chunks", error));
+                    return;
+                }
+                if (captureStreams.get(key) != out) return;
+                ChunkSnapshot[][] chunks = new ChunkSnapshot[(bounds.maxX() >> 4) - minChunkX + 1][(bounds.maxZ() >> 4) - minChunkZ + 1];
+                for (CompletableFuture<Chunk> load : loads) {
+                    Chunk chunk = load.join();
+                    chunks[chunk.getX() - minChunkX][chunk.getZ() - minChunkZ] = chunk.getChunkSnapshot(false, false, false);
+                }
+                Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> write(chunks, minChunkX, minChunkZ));
+            }));
+        }
+
+        private void write(ChunkSnapshot[][] chunks, int minChunkX, int minChunkZ) {
+            try {
+                TemplateCursor cursor = new TemplateCursor(bounds);
+                for (long i = 0; i < bounds.volume(); i++) {
+                    ChunkSnapshot chunk = chunks[(cursor.x >> 4) - minChunkX][(cursor.z >> 4) - minChunkZ];
+                    append(chunk.getBlockData(cursor.x & 15, cursor.y, cursor.z & 15));
+                    cursor.advance();
+                }
+                writeRun();
+                out.close();
+                Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                Bukkit.getScheduler().runTask(plugin, this::saved);
+            } catch (Exception ex) {
+                Bukkit.getScheduler().runTask(plugin, () -> failed(ex));
+            }
+        }
+
+        private void append(BlockData state) throws IOException {
+            if (state.equals(runState)) {
+                runLength++;
+                return;
+            }
+            writeRun();
+            runState = state;
+            runLength = 1;
+        }
+
+        private void writeRun() throws IOException {
+            if (runLength == 0) return;
+            out.writeLong(runLength);
+            out.writeUTF(runState.getAsString());
+        }
+
+        private void saved() {
+            if (!captureStreams.remove(key, out)) {
+                // The arena was deleted while we were writing it.
+                try {
+                    Files.deleteIfExists(target.toPath());
+                } catch (IOException ignored) {
+                }
+                return;
+            }
+            config.set(key + ".name", name);
+            config.set(key + ".world", world.getName());
+            config.set(key + ".spawn1", null);
+            config.set(key + ".spawn2", null);
+            save();
+            invalidateSnapshot(key);
+            if (requester.isOnline())
+                requester.sendMessage("§aDuel arena template saved: §f" + name + " §7(" + bounds.volume() + " blocks). Set both duel spawns again with /dueladmin spawn.");
+        }
+
+        private void failed(Exception ex) {
+            boolean deleted = !captureStreams.remove(key, out);
+            closeQuietly(out);
+            try {
+                Files.deleteIfExists(temp.toPath());
+            } catch (IOException ignored) {
+            }
+            if (deleted) return;
+            plugin.getLogger().warning("Duel arena capture failed for " + key + ": " + ex.getMessage());
+            if (requester.isOnline()) requester.sendMessage("§cDuel arena capture failed: " + ex.getMessage());
+        }
+    }
+
+    private record TemplateBounds(int version, String worldName, int minX, int minY, int minZ, int maxX, int maxY, int maxZ, long volume) {
+        static TemplateBounds read(DataInputStream in) throws IOException {
+            int version = in.readInt();
+            if (version != 1 && version != 2) throw new IOException("Unsupported snapshot version " + version);
+            String worldName = in.readUTF();
+            int minX = in.readInt(), minY = in.readInt(), minZ = in.readInt();
+            int maxX = in.readInt(), maxY = in.readInt(), maxZ = in.readInt();
+            long volume = version == 1 ? in.readInt() : in.readLong();
+            return new TemplateBounds(version, worldName, minX, minY, minZ, maxX, maxY, maxZ, volume);
+        }
+
+        void write(DataOutputStream out) throws IOException {
+            out.writeInt(version);
+            out.writeUTF(worldName);
+            out.writeInt(minX);
+            out.writeInt(minY);
+            out.writeInt(minZ);
+            out.writeInt(maxX);
+            out.writeInt(maxY);
+            out.writeInt(maxZ);
+            out.writeLong(volume);
+        }
+
+        boolean contains(int x, int y, int z) {
+            return x >= minX && x <= maxX && y >= minY && y <= maxY && z >= minZ && z <= maxZ;
+        }
+    }
+
+    // Template files store blocks with Z varying fastest, then X, then Y.
+    private static final class TemplateCursor {
+        final TemplateBounds bounds;
+        int x, y, z;
+
+        TemplateCursor(TemplateBounds bounds) {
+            this.bounds = bounds;
+            x = bounds.minX();
+            y = bounds.minY();
+            z = bounds.minZ();
+        }
+
+        void advance() {
+            if (z < bounds.maxZ()) {
+                z++;
+                return;
+            }
+            z = bounds.minZ();
+            if (x < bounds.maxX()) {
+                x++;
+                return;
+            }
+            x = bounds.minX();
+            y++;
+        }
+    }
+
+    private static final class TemplateReader implements Closeable {
+        final TemplateBounds bounds;
+        private final DataInputStream in;
+        private final Map<String, BlockData> parsed = new HashMap<>();
+        private BlockData run;
+        private long runLeft;
+
+        TemplateReader(File file) throws IOException {
+            in = new DataInputStream(new BufferedInputStream(new GZIPInputStream(new FileInputStream(file), 65536), 65536));
+            try {
+                bounds = TemplateBounds.read(in);
+            } catch (IOException ex) {
+                in.close();
+                throw ex;
+            }
+        }
+
+        BlockData next() throws IOException {
+            if (bounds.version() == 1) return readLegacyBlock();
+            if (runLeft == 0) {
+                runLeft = in.readLong();
+                if (runLeft < 1) throw new IOException("Bad run length in snapshot");
+                run = parsed.computeIfAbsent(in.readUTF(), Bukkit::createBlockData);
+            }
+            runLeft--;
+            return run;
+        }
+
+        private BlockData readLegacyBlock() throws IOException {
+            String material = in.readUTF(), encoded = in.readUTF();
+            try {
+                return Bukkit.createBlockData(encoded);
+            } catch (IllegalArgumentException ex) {
+                Material type = Material.matchMaterial(material);
+                if (type == null) throw new IOException("Invalid block in template: " + material);
+                return type.createBlockData();
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            in.close();
+        }
+    }
+
+    private static void closeQuietly(Closeable closeable) {
+        try {
+            closeable.close();
+        } catch (IOException ignored) {
+        }
     }
     private static final class FastGzip extends GZIPOutputStream{FastGzip(OutputStream out)throws IOException{super(out,65536);def.setLevel(Deflater.BEST_SPEED);}}
     private List<UUID> concat(List<UUID>a,List<UUID>b){List<UUID> out=new ArrayList<>(a);out.addAll(b);return out;}
@@ -250,17 +502,190 @@ public final class DuelManager {
     public boolean explosionBlockInside(Location explosion,org.bukkit.block.Block block){Match match=matchAt(explosion);return match!=null&&inside(match,block.getLocation());}
     public boolean canHitCrystal(Player attacker,org.bukkit.entity.EnderCrystal crystal){Match match=attacker==null?null:matches.get(attacker.getUniqueId());return match!=null&&match.active&&!match.ended&&arenaRule(match.arena,"explosions")&&inside(match,crystal.getLocation());}
     public boolean canCrystalDamage(Player victim,org.bukkit.entity.EnderCrystal crystal){Match match=victim==null?null:matches.get(victim.getUniqueId());return match!=null&&match.active&&!match.ended&&arenaRule(match.arena,"explosions")&&inside(match,crystal.getLocation());}
-    private final class CopyJob implements Runnable{
-        final Match match;final DataInputStream input;World world;int minX,minY,minZ,maxX,maxY,maxZ,x,y,z;long total,placed,remaining;BlockData run;
-        CopyJob(Match match,File file)throws IOException{this.match=match;input=new DataInputStream(new BufferedInputStream(new GZIPInputStream(new FileInputStream(file),65536),65536));match.snapshotVersion=input.readInt();if(match.snapshotVersion!=1&&match.snapshotVersion!=2)throw new IOException("Unsupported snapshot version for duel arena: "+match.snapshotVersion);String worldName=input.readUTF();if(Bukkit.getWorld(worldName)==null)throw new IOException("Template world is not loaded: "+worldName);world=instanceWorld();minX=input.readInt();minY=input.readInt();minZ=input.readInt();maxX=input.readInt();maxY=input.readInt();maxZ=input.readInt();total=match.snapshotVersion==1?input.readInt():input.readLong();match.minX=minX;match.minY=minY;match.minZ=minZ;match.maxX=maxX;match.maxY=maxY;match.maxZ=maxZ;long width=(long)maxX-minX+1,height=(long)maxY-minY+1,depth=(long)maxZ-minZ+1,volume;try{volume=Math.multiplyExact(Math.multiplyExact(width,height),depth);}catch(ArithmeticException ex){throw new IOException("Invalid template bounds.",ex);}if(width<1||height<1||depth<1||total!=volume)throw new IOException("Snapshot block count does not match its bounds.");if(minY<world.getMinHeight()||maxY>=world.getMaxHeight())throw new IOException("Template Y bounds do not fit the duel world.");if(width>GRID_STEP-256||depth>GRID_STEP-256)throw new IOException("Template exceeds the 7936-block instance grid size.");boolean templateAlreadyOccupied=new HashSet<>(matches.values()).stream().anyMatch(other->other!=match&&!other.ended&&other.arena.equalsIgnoreCase(match.arena));Long available=templateAlreadyOccupied?null:freeInstances.poll();long cell=available==null?nextInstance++:available;match.instanceCell=cell;int targetX=64+(int)((cell%64)*GRID_STEP);int targetZ=64+(int)((cell/64+1)*GRID_STEP);match.dx=targetX-minX;match.dz=targetZ-minZ;match.world=world;x=minX;y=minY;z=minZ;}
-        public void run(){long started=System.nanoTime();try{long deadline=arenaWorkDeadline(COPY_BUDGET_NANOS);int budget=BLOCKS_PER_TICK;long tick=Bukkit.getCurrentTick();if(tick>=match.nextGenerationTitleTick){for(UUID id:match.all()){Player player=Bukkit.getPlayer(id);if(player!=null)player.sendTitle("§eGenerating Arena","§7Please wait while the duel arena is prepared",0,40,0);}match.nextGenerationTitleTick=tick+20;}while(budget-->0&&placed<total&&System.nanoTime()<deadline){BlockData data;if(match.snapshotVersion==1){String material=input.readUTF(),encoded=input.readUTF();try{data=Bukkit.createBlockData(encoded);}catch(IllegalArgumentException ex){Material m=Material.matchMaterial(material);if(m==null)throw new IOException("Invalid block in template: "+material);data=m.createBlockData();}}else{if(remaining==0){remaining=input.readLong();String encoded=input.readUTF();if(remaining<1)throw new IOException("Bad run length in snapshot");run=Bukkit.createBlockData(encoded);}data=run;remaining--;}world.getBlockAt(x+match.dx,y,z+match.dz).setBlockData(data,false);placed++;advance();}if(placed>=total){input.close();match.copyTask.cancel();for(UUID id:match.all()){Player player=Bukkit.getPlayer(id);if(player!=null)player.sendTitle("§aArena Ready","§7Teleporting you now",0,20,5);}teleportAndStart(match);}}catch(Exception ex){try{input.close();}catch(IOException ignored){}if(match.copyTask!=null)match.copyTask.cancel();plugin.getLogger().warning("Duel arena copy failed: "+ex.getMessage());finish(match,null);}finally{recordArenaWork(started);}}
-        void advance(){if(z<maxZ)z++;else{z=minZ;if(x<maxX)x++;else{x=minX;y++;}}}
+    private abstract class PasteJob implements Runnable {
+        final Match match;
+        final TemplateReader reader;
+        private TemplateCursor cursor;
+        private BukkitTask task;
+        private long pasted;
+
+        PasteJob(Match match, TemplateReader reader) {
+            this.match = match;
+            this.reader = reader;
+        }
+
+        BukkitTask start() {
+            cursor = new TemplateCursor(reader.bounds);
+            return task = Bukkit.getScheduler().runTaskTimer(plugin, this, 1L, 1L);
+        }
+
+        @Override
+        public void run() {
+            long started = System.nanoTime();
+            try {
+                long deadline = arenaWorkDeadline(COPY_BUDGET_NANOS);
+                long total = reader.bounds.volume();
+                for (int budget = BLOCKS_PER_TICK; budget > 0 && pasted < total && System.nanoTime() < deadline; budget--) {
+                    Block block = match.world.getBlockAt(cursor.x + match.dx, cursor.y, cursor.z + match.dz);
+                    BlockData data = reader.next();
+                    // Most of a template is air landing on air, and a reset only differs where players built or broke.
+                    if (block.getType() != data.getMaterial() || !block.getBlockData().equals(data)) block.setBlockData(data, false);
+                    cursor.advance();
+                    pasted++;
+                }
+                if (pasted >= total) {
+                    stop();
+                    completed();
+                }
+            } catch (Exception ex) {
+                stop();
+                failed(ex);
+            } finally {
+                recordArenaWork(started);
+            }
+        }
+
+        private void stop() {
+            task.cancel();
+            closeQuietly(reader);
+        }
+
+        abstract void completed();
+
+        abstract void failed(Exception ex);
     }
-    private final class ResetJob implements Runnable{
-        final Match match;final DataInputStream input;int x,y,z;long total,done,remaining;BlockData run;int version;boolean failed;
-        ResetJob(Match match,File file)throws IOException{this.match=match;input=new DataInputStream(new BufferedInputStream(new GZIPInputStream(new FileInputStream(file),65536),65536));version=input.readInt();input.readUTF();x=input.readInt();y=input.readInt();z=input.readInt();int maxX=input.readInt(),maxY=input.readInt(),maxZ=input.readInt();total=version==1?input.readInt():input.readLong();if(total<1||x!=match.minX||y!=match.minY||z!=match.minZ||maxX!=match.maxX||maxY!=match.maxY||maxZ!=match.maxZ)throw new IOException("Snapshot bounds changed since arena copy.");}
-        public void run(){long started=System.nanoTime();try{long deadline=arenaWorkDeadline(COPY_BUDGET_NANOS);int budget=BLOCKS_PER_TICK;while(budget-->0&&done<total&&System.nanoTime()<deadline){BlockData data;if(version==1){String material=input.readUTF(),encoded=input.readUTF();try{data=Bukkit.createBlockData(encoded);}catch(IllegalArgumentException ex){Material m=Material.matchMaterial(material);if(m==null)throw new IOException("Invalid template block: "+material);data=m.createBlockData();}}else{if(remaining==0){remaining=input.readLong();String encoded=input.readUTF();if(remaining<1)throw new IOException("Invalid snapshot run length");run=Bukkit.createBlockData(encoded);}data=run;remaining--;}match.world.getBlockAt(x+match.dx,y,z+match.dz).setBlockData(data,false);done++;advance();}if(done>=total){input.close();match.resetTask.cancel();removeArenaDrops(match);freeInstances.add(match.instanceCell);}}catch(Exception ex){failed=true;try{input.close();}catch(IOException ignored){}if(match.resetTask!=null)match.resetTask.cancel();plugin.getLogger().warning("Duel arena reset failed for match #"+match.id+"; instance cell will not be reused: "+ex.getMessage());}finally{recordArenaWork(started);}}
-        void advance(){if(z<match.maxZ)z++;else{z=match.minZ;if(x<match.maxX)x++;else{x=match.minX;y++;}}}
+
+    private final class CopyJob extends PasteJob {
+        private long nextTitleTick;
+
+        CopyJob(Match match, File template) throws IOException {
+            super(match, new TemplateReader(template));
+            try {
+                placeInCell();
+            } catch (IOException | RuntimeException ex) {
+                closeQuietly(reader);
+                throw ex;
+            }
+        }
+
+        private void placeInCell() throws IOException {
+            TemplateBounds bounds = reader.bounds;
+            if (Bukkit.getWorld(bounds.worldName()) == null) throw new IOException("Template world is not loaded: " + bounds.worldName());
+            World world = instanceWorld();
+            long width = (long) bounds.maxX() - bounds.minX() + 1;
+            long height = (long) bounds.maxY() - bounds.minY() + 1;
+            long depth = (long) bounds.maxZ() - bounds.minZ() + 1;
+            long volume;
+            try {
+                volume = Math.multiplyExact(Math.multiplyExact(width, height), depth);
+            } catch (ArithmeticException ex) {
+                throw new IOException("Invalid template bounds.", ex);
+            }
+            if (width < 1 || height < 1 || depth < 1 || bounds.volume() != volume)
+                throw new IOException("Snapshot block count does not match its bounds.");
+            if (bounds.minY() < world.getMinHeight() || bounds.maxY() >= world.getMaxHeight())
+                throw new IOException("Template Y bounds do not fit the duel world.");
+            if (width > GRID_STEP - 256 || depth > GRID_STEP - 256)
+                throw new IOException("Template exceeds the 7936-block instance grid size.");
+
+            boolean arenaInUse = matches.values().stream()
+                    .anyMatch(other -> other != match && !other.ended && other.arena.equalsIgnoreCase(match.arena));
+            Long freeCell = arenaInUse ? null : freeInstances.poll();
+            long cell = freeCell == null ? nextInstance++ : freeCell;
+            match.instanceCell = cell;
+            match.dx = 64 + (int) ((cell % 64) * GRID_STEP) - bounds.minX();
+            match.dz = 64 + (int) ((cell / 64 + 1) * GRID_STEP) - bounds.minZ();
+            match.minX = bounds.minX();
+            match.minY = bounds.minY();
+            match.minZ = bounds.minZ();
+            match.maxX = bounds.maxX();
+            match.maxY = bounds.maxY();
+            match.maxZ = bounds.maxZ();
+            match.world = world;
+        }
+
+        void begin() {
+            TemplateBounds bounds = reader.bounds;
+            List<CompletableFuture<Chunk>> loads = new ArrayList<>();
+            for (int cx = (bounds.minX() + match.dx) >> 4; cx <= (bounds.maxX() + match.dx) >> 4; cx++)
+                for (int cz = (bounds.minZ() + match.dz) >> 4; cz <= (bounds.maxZ() + match.dz) >> 4; cz++)
+                    loads.add(match.world.getChunkAtAsync(cx, cz));
+            CompletableFuture.allOf(loads.toArray(CompletableFuture[]::new))
+                    .whenComplete((ignored, error) -> Bukkit.getScheduler().runTask(plugin, () -> chunksLoaded(loads, error)));
+        }
+
+        private void chunksLoaded(List<CompletableFuture<Chunk>> loads, Throwable error) {
+            if (match.ended || error != null) {
+                closeQuietly(reader);
+                if (error != null) failed(new IOException("could not load arena chunks", error));
+                return;
+            }
+            for (CompletableFuture<Chunk> load : loads) {
+                Chunk chunk = load.join();
+                chunk.addPluginChunkTicket(plugin);
+                match.pinnedChunks.add(chunk);
+            }
+            match.copyTask = start();
+        }
+
+        @Override
+        public void run() {
+            long tick = Bukkit.getCurrentTick();
+            if (tick >= nextTitleTick) {
+                nextTitleTick = tick + 20;
+                showTitle(match, "§eGenerating Arena", "§7Please wait while the duel arena is prepared", 40, 0);
+            }
+            super.run();
+        }
+
+        @Override
+        void completed() {
+            showTitle(match, "§aArena Ready", "§7Teleporting you now", 20, 5);
+            teleportAndStart(match);
+        }
+
+        @Override
+        void failed(Exception ex) {
+            plugin.getLogger().warning("Duel arena copy failed: " + ex.getMessage());
+            finish(match, null);
+        }
+    }
+
+    private final class ResetJob extends PasteJob {
+        ResetJob(Match match, File template) throws IOException {
+            super(match, new TemplateReader(template));
+            TemplateBounds b = reader.bounds;
+            if (b.volume() < 1 || b.minX() != match.minX || b.minY() != match.minY || b.minZ() != match.minZ
+                    || b.maxX() != match.maxX || b.maxY() != match.maxY || b.maxZ() != match.maxZ) {
+                closeQuietly(reader);
+                throw new IOException("Snapshot bounds changed since arena copy.");
+            }
+        }
+
+        @Override
+        void completed() {
+            removeArenaDrops(match);
+            freeInstances.add(match.instanceCell);
+            unpinChunks(match);
+        }
+
+        @Override
+        void failed(Exception ex) {
+            unpinChunks(match);
+            plugin.getLogger().warning("Duel arena reset failed for match #" + match.id + "; instance cell will not be reused: " + ex.getMessage());
+        }
+    }
+
+    private void unpinChunks(Match match) {
+        for (Chunk chunk : match.pinnedChunks) chunk.removePluginChunkTicket(plugin);
+        match.pinnedChunks.clear();
+    }
+
+    private void showTitle(Match match, String title, String subtitle, int stay, int fadeOut) {
+        for (UUID id : match.all()) {
+            Player player = Bukkit.getPlayer(id);
+            if (player != null) player.sendTitle(title, subtitle, 0, stay, fadeOut);
+        }
     }
     private void teleportAndStart(Match match){
         Location a=spawn(match.arena,1),b=spawn(match.arena,2);if(a==null||b==null){finish(match,null);return;}a=shift(a,match.dx,match.dz,match.world);b=shift(b,match.dx,match.dz,match.world);
@@ -276,13 +701,13 @@ public final class DuelManager {
     private void updateScoreboard(Player p,Match match){if(!plugin.preference(p,"scoreboard"))return;UUID id=p.getUniqueId();Scoreboard board=match.scoreboards.get(id);Objective objective;if(board==null){board=Bukkit.getScoreboardManager().getNewScoreboard();objective=board.registerNewObjective("duel","dummy","§c§lDUEL");objective.setDisplaySlot(DisplaySlot.SIDEBAR);match.scoreboards.put(id,board);match.scoreboardLines.put(id,new HashSet<>());}else{objective=board.getObjective("duel");if(objective==null){objective=board.registerNewObjective("duel","dummy","§c§lDUEL");objective.setDisplaySlot(DisplaySlot.SIDEBAR);}}for(String previous:match.scoreboardLines.getOrDefault(id,Set.of()))board.resetScores(previous);Set<String> lines=new HashSet<>();String[] values={match.partyFfa?"§7Mode":"§7Opponent","§f"+match.opponentName(id),"§7Kit","§b"+match.kit,"§7Time","§f"+format(match.elapsed)};for(int i=0;i<values.length;i++){int score=6-i;objective.getScore(values[i]).setScore(score);lines.add(values[i]);}match.scoreboardLines.put(id,lines);p.setScoreboard(board);}
     private String format(int seconds){return String.format(Locale.ROOT,"%02d:%02d",seconds/60,seconds%60);}
     private void removeArenaDrops(Match match){double minX=match.minX+match.dx,minY=match.minY,minZ=match.minZ+match.dz,maxX=match.maxX+match.dx+1.0,maxY=match.maxY+1.0,maxZ=match.maxZ+match.dz+1.0;org.bukkit.util.BoundingBox box=new org.bukkit.util.BoundingBox(minX,minY,minZ,maxX,maxY,maxZ);for(org.bukkit.entity.Entity entity:match.world.getNearbyEntities(box))if(entity instanceof org.bukkit.entity.Item||entity instanceof org.bukkit.entity.ExperienceOrb)entity.remove();}
-    private void finish(Match match,UUID loser){if(match==null||match.ended)return;match.ended=true;if(match.copyTask!=null)match.copyTask.cancel();if(match.countdown!=null)match.countdown.cancel();if(match.boardTask!=null)match.boardTask.cancel();if(match.instanceCell>=0&&match.world!=null){try{match.resetTask=Bukkit.getScheduler().runTaskTimer(plugin,new ResetJob(match,snapshotFile(FFAPlugin.key(match.arena))),1L,1L);}catch(Exception ex){plugin.getLogger().warning("Could not start duel arena reset for match #"+match.id+": "+ex.getMessage()+"; cell held to prevent dirty reuse.");}}
+    private void finish(Match match,UUID loser){if(match==null||match.ended)return;match.ended=true;if(match.copyTask!=null)match.copyTask.cancel();if(match.countdown!=null)match.countdown.cancel();if(match.boardTask!=null)match.boardTask.cancel();if(match.instanceCell>=0&&match.world!=null){try{match.resetTask=new ResetJob(match,snapshotFile(FFAPlugin.key(match.arena))).start();}catch(Exception ex){unpinChunks(match);plugin.getLogger().warning("Could not start duel arena reset for match #"+match.id+": "+ex.getMessage()+"; cell held to prevent dirty reuse.");}}
         Set<UUID> winners=Set.of();if(loser!=null){if(match.partyFfa)winners=match.all().stream().filter(id->!id.equals(loser)&&!match.dead.contains(id)&&!match.departed.contains(id)).collect(java.util.stream.Collectors.toSet());else winners=new HashSet<>(match.teamOne.contains(loser)?match.teamTwo:match.teamOne);}
         for(UUID id:match.all()){if(match.departed.contains(id))continue;matches.remove(id);Player p=Bukkit.getPlayer(id);PlayerState state=savedStates.get(id);if(p!=null){p.setInvulnerable(false);p.setFireTicks(0);if(p.isDead()){restoreAfterRespawn.add(id);}else{savedStates.remove(id);if(state!=null)state.restore(p);Location mainSpawn=plugin.getSpawn();if(mainSpawn!=null)p.teleport(mainSpawn);plugin.giveLobbyItems(p);plugin.applyPreferences(p);}p.sendMessage(loser==null?"§cDuel ended because the arena/player was unavailable.":winners.contains(id)?"§aYou won the duel!":match.partyFfa?"§cYou were eliminated from the party free-for-all.":"§cYour team lost the duel.");}else if(state!=null){if(id.equals(loser))restoreAfterRespawn.add(id);}}
         for(UUID id:winners){Player p=Bukkit.getPlayer(id);if(p!=null)p.sendTitle("§aVictory!","§7Duel complete",0,50,10);}
     }
     private final class Match{
-        final long id;final QueueGroup one,two;final List<UUID> teamOne,teamTwo;final String kit,arena;final boolean partyMode,partyFfa;final Set<UUID> dead=new HashSet<>(),departed=new HashSet<>();final Map<UUID,Scoreboard> scoreboards=new HashMap<>();final Map<UUID,Set<String>> scoreboardLines=new HashMap<>();boolean active,ended;int elapsed,dx,dz,snapshotVersion;long nextGenerationTitleTick;long instanceCell=-1;World world;int minX,minY,minZ,maxX,maxY,maxZ;BukkitTask copyTask,countdown,boardTask,resetTask;
+        final long id;final QueueGroup one,two;final List<UUID> teamOne,teamTwo;final String kit,arena;final boolean partyMode,partyFfa;final Set<UUID> dead=new HashSet<>(),departed=new HashSet<>();final Map<UUID,Scoreboard> scoreboards=new HashMap<>();final List<Chunk> pinnedChunks=new ArrayList<>();final Map<UUID,Set<String>> scoreboardLines=new HashMap<>();boolean active,ended;int elapsed,dx,dz;long instanceCell=-1;World world;int minX,minY,minZ,maxX,maxY,maxZ;BukkitTask copyTask,countdown,boardTask,resetTask;
         Match(long id,QueueGroup one,QueueGroup two,boolean partyFfa){this.id=id;this.one=one;this.two=two;teamOne=one.players;teamTwo=two==null?List.of():two.players;kit=one.kit;arena=one.arena;partyMode=one.party;this.partyFfa=partyFfa;}
         List<UUID> all(){return concat(teamOne,teamTwo).stream().filter(id->!departed.contains(id)).toList();}boolean sameTeam(UUID a,UUID b){return !partyFfa&&(teamOne.contains(a)&&teamOne.contains(b)||teamTwo.contains(a)&&teamTwo.contains(b));}String opponentName(UUID p){if(partyFfa)return Math.max(0,(int)teamOne.stream().filter(id->!dead.contains(id)&&!departed.contains(id)&&!id.equals(p)).count())+" opponents";List<UUID> opp=teamOne.contains(p)?teamTwo:teamOne;return opp.stream().map(Bukkit::getPlayer).filter(Objects::nonNull).map(Player::getName).reduce((a,b)->a+", "+b).orElse("Opponent");}
     }
