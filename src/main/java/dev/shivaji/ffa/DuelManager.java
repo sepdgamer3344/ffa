@@ -34,10 +34,10 @@ import java.util.zip.GZIPOutputStream;
 /** Isolated 1v1 duels and party free-for-all matches with streamed arena instancing. */
 public final class DuelManager {
     private static final int MAX_PARTY_SIZE = 20;
-    private static final int BLOCKS_PER_TICK = 12000;
-    private static final long COPY_BUDGET_NANOS = 5_000_000L;
+    private static final int BLOCKS_PER_TICK = 500_000;
+    private static final long COPY_BUDGET_NANOS = 12_000_000L;
     /** Shared cap for all duel template copies/resets in one server tick. */
-    private static final long GLOBAL_ARENA_WORK_BUDGET_NANOS = 8_000_000L;
+    private static final long GLOBAL_ARENA_WORK_BUDGET_NANOS = 18_000_000L;
     private static final int GRID_STEP = 8192;
     private final FFAPlugin plugin;
     private final YamlConfiguration config;
