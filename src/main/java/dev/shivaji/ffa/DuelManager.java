@@ -9,6 +9,7 @@ import org.bukkit.NamespacedKey;
 import org.bukkit.World;
 import org.bukkit.WorldCreator;
 import org.bukkit.WorldType;
+import org.bukkit.block.Block;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
@@ -425,6 +426,7 @@ public final class DuelManager {
     private static final class TemplateReader implements Closeable {
         final TemplateBounds bounds;
         private final DataInputStream in;
+        private final Map<String, BlockData> parsed = new HashMap<>();
         private BlockData run;
         private long runLeft;
 
@@ -443,7 +445,7 @@ public final class DuelManager {
             if (runLeft == 0) {
                 runLeft = in.readLong();
                 if (runLeft < 1) throw new IOException("Bad run length in snapshot");
-                run = Bukkit.createBlockData(in.readUTF());
+                run = parsed.computeIfAbsent(in.readUTF(), Bukkit::createBlockData);
             }
             runLeft--;
             return run;
@@ -509,7 +511,10 @@ public final class DuelManager {
                 long deadline = arenaWorkDeadline(COPY_BUDGET_NANOS);
                 long total = reader.bounds.volume();
                 for (int budget = BLOCKS_PER_TICK; budget > 0 && pasted < total && System.nanoTime() < deadline; budget--) {
-                    match.world.getBlockAt(cursor.x + match.dx, cursor.y, cursor.z + match.dz).setBlockData(reader.next(), false);
+                    Block block = match.world.getBlockAt(cursor.x + match.dx, cursor.y, cursor.z + match.dz);
+                    BlockData data = reader.next();
+                    // Most of a template is air landing on air, and a reset only differs where players built or broke.
+                    if (block.getType() != data.getMaterial() || !block.getBlockData().equals(data)) block.setBlockData(data, false);
                     cursor.advance();
                     pasted++;
                 }
