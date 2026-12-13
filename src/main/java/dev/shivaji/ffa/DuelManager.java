@@ -1,6 +1,7 @@
 package dev.shivaji.ffa;
 
 import org.bukkit.Bukkit;
+import org.bukkit.Chunk;
 import org.bukkit.GameMode;
 import org.bukkit.GameRule;
 import org.bukkit.Location;
@@ -24,6 +25,7 @@ import java.io.*;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.zip.Deflater;
 import java.util.zip.GZIPInputStream;
@@ -266,7 +268,7 @@ public final class DuelManager {
         long id=nextMatch++;File template=snapshotFile(FFAPlugin.key(one.arena));if(!template.isFile()){String error="Duel template file is missing.";if(two==null)notify(one,"§cDuel template load failed: "+error);else notify(one,two,"§cDuel template load failed: "+error);return;}
         final Match match=new Match(id,one,two,partyFfa);List<UUID> participants=two==null?one.players:concat(one.players,two.players);for(UUID uuid:participants){matches.put(uuid,match);Player p=Bukkit.getPlayer(uuid);if(p!=null){savedStates.put(uuid,new PlayerState(p));sendToWaitingSpawn(p);}}
         if(two==null)notify(one,"§ePreparing your party free-for-all arena copy #"+id+"...");else notify(one,two,"§ePreparing isolated arena copy #"+id+"...");for(UUID uuid:participants){Player joining=Bukkit.getPlayer(uuid);if(joining!=null)joining.sendTitle("§eJoining...","§7Preparing your arena",0,40,10);}
-        try{match.copyTask=new CopyJob(match,template).start();}catch(Exception ex){finish(match,null);plugin.getLogger().warning("Could not begin duel arena copy: "+ex.getMessage());}
+        try{new CopyJob(match,template).begin();}catch(Exception ex){finish(match,null);plugin.getLogger().warning("Could not begin duel arena copy: "+ex.getMessage());}
     }
     private final class CaptureJob implements Runnable {
         final String key, name;
@@ -589,6 +591,30 @@ public final class DuelManager {
             match.world = world;
         }
 
+        void begin() {
+            TemplateBounds bounds = reader.bounds;
+            List<CompletableFuture<Chunk>> loads = new ArrayList<>();
+            for (int cx = (bounds.minX() + match.dx) >> 4; cx <= (bounds.maxX() + match.dx) >> 4; cx++)
+                for (int cz = (bounds.minZ() + match.dz) >> 4; cz <= (bounds.maxZ() + match.dz) >> 4; cz++)
+                    loads.add(match.world.getChunkAtAsync(cx, cz));
+            CompletableFuture.allOf(loads.toArray(CompletableFuture[]::new))
+                    .whenComplete((ignored, error) -> Bukkit.getScheduler().runTask(plugin, () -> chunksLoaded(loads, error)));
+        }
+
+        private void chunksLoaded(List<CompletableFuture<Chunk>> loads, Throwable error) {
+            if (match.ended || error != null) {
+                closeQuietly(reader);
+                if (error != null) failed(new IOException("could not load arena chunks", error));
+                return;
+            }
+            for (CompletableFuture<Chunk> load : loads) {
+                Chunk chunk = load.join();
+                chunk.addPluginChunkTicket(plugin);
+                match.pinnedChunks.add(chunk);
+            }
+            match.copyTask = start();
+        }
+
         @Override
         public void run() {
             long tick = Bukkit.getCurrentTick();
@@ -627,12 +653,19 @@ public final class DuelManager {
         void completed() {
             removeArenaDrops(match);
             freeInstances.add(match.instanceCell);
+            unpinChunks(match);
         }
 
         @Override
         void failed(Exception ex) {
+            unpinChunks(match);
             plugin.getLogger().warning("Duel arena reset failed for match #" + match.id + "; instance cell will not be reused: " + ex.getMessage());
         }
+    }
+
+    private void unpinChunks(Match match) {
+        for (Chunk chunk : match.pinnedChunks) chunk.removePluginChunkTicket(plugin);
+        match.pinnedChunks.clear();
     }
 
     private void showTitle(Match match, String title, String subtitle, int stay, int fadeOut) {
@@ -655,13 +688,13 @@ public final class DuelManager {
     private void updateScoreboard(Player p,Match match){if(!plugin.preference(p,"scoreboard"))return;UUID id=p.getUniqueId();Scoreboard board=match.scoreboards.get(id);Objective objective;if(board==null){board=Bukkit.getScoreboardManager().getNewScoreboard();objective=board.registerNewObjective("duel","dummy","§c§lDUEL");objective.setDisplaySlot(DisplaySlot.SIDEBAR);match.scoreboards.put(id,board);match.scoreboardLines.put(id,new HashSet<>());}else{objective=board.getObjective("duel");if(objective==null){objective=board.registerNewObjective("duel","dummy","§c§lDUEL");objective.setDisplaySlot(DisplaySlot.SIDEBAR);}}for(String previous:match.scoreboardLines.getOrDefault(id,Set.of()))board.resetScores(previous);Set<String> lines=new HashSet<>();String[] values={match.partyFfa?"§7Mode":"§7Opponent","§f"+match.opponentName(id),"§7Kit","§b"+match.kit,"§7Time","§f"+format(match.elapsed)};for(int i=0;i<values.length;i++){int score=6-i;objective.getScore(values[i]).setScore(score);lines.add(values[i]);}match.scoreboardLines.put(id,lines);p.setScoreboard(board);}
     private String format(int seconds){return String.format(Locale.ROOT,"%02d:%02d",seconds/60,seconds%60);}
     private void removeArenaDrops(Match match){double minX=match.minX+match.dx,minY=match.minY,minZ=match.minZ+match.dz,maxX=match.maxX+match.dx+1.0,maxY=match.maxY+1.0,maxZ=match.maxZ+match.dz+1.0;org.bukkit.util.BoundingBox box=new org.bukkit.util.BoundingBox(minX,minY,minZ,maxX,maxY,maxZ);for(org.bukkit.entity.Entity entity:match.world.getNearbyEntities(box))if(entity instanceof org.bukkit.entity.Item||entity instanceof org.bukkit.entity.ExperienceOrb)entity.remove();}
-    private void finish(Match match,UUID loser){if(match==null||match.ended)return;match.ended=true;if(match.copyTask!=null)match.copyTask.cancel();if(match.countdown!=null)match.countdown.cancel();if(match.boardTask!=null)match.boardTask.cancel();if(match.instanceCell>=0&&match.world!=null){try{match.resetTask=new ResetJob(match,snapshotFile(FFAPlugin.key(match.arena))).start();}catch(Exception ex){plugin.getLogger().warning("Could not start duel arena reset for match #"+match.id+": "+ex.getMessage()+"; cell held to prevent dirty reuse.");}}
+    private void finish(Match match,UUID loser){if(match==null||match.ended)return;match.ended=true;if(match.copyTask!=null)match.copyTask.cancel();if(match.countdown!=null)match.countdown.cancel();if(match.boardTask!=null)match.boardTask.cancel();if(match.instanceCell>=0&&match.world!=null){try{match.resetTask=new ResetJob(match,snapshotFile(FFAPlugin.key(match.arena))).start();}catch(Exception ex){unpinChunks(match);plugin.getLogger().warning("Could not start duel arena reset for match #"+match.id+": "+ex.getMessage()+"; cell held to prevent dirty reuse.");}}
         Set<UUID> winners=Set.of();if(loser!=null){if(match.partyFfa)winners=match.all().stream().filter(id->!id.equals(loser)&&!match.dead.contains(id)&&!match.departed.contains(id)).collect(java.util.stream.Collectors.toSet());else winners=new HashSet<>(match.teamOne.contains(loser)?match.teamTwo:match.teamOne);}
         for(UUID id:match.all()){if(match.departed.contains(id))continue;matches.remove(id);Player p=Bukkit.getPlayer(id);PlayerState state=savedStates.get(id);if(p!=null){p.setInvulnerable(false);p.setFireTicks(0);if(p.isDead()){restoreAfterRespawn.add(id);}else{savedStates.remove(id);if(state!=null)state.restore(p);Location mainSpawn=plugin.getSpawn();if(mainSpawn!=null)p.teleport(mainSpawn);plugin.giveLobbyItems(p);plugin.applyPreferences(p);}p.sendMessage(loser==null?"§cDuel ended because the arena/player was unavailable.":winners.contains(id)?"§aYou won the duel!":match.partyFfa?"§cYou were eliminated from the party free-for-all.":"§cYour team lost the duel.");}else if(state!=null){if(id.equals(loser))restoreAfterRespawn.add(id);}}
         for(UUID id:winners){Player p=Bukkit.getPlayer(id);if(p!=null)p.sendTitle("§aVictory!","§7Duel complete",0,50,10);}
     }
     private final class Match{
-        final long id;final QueueGroup one,two;final List<UUID> teamOne,teamTwo;final String kit,arena;final boolean partyMode,partyFfa;final Set<UUID> dead=new HashSet<>(),departed=new HashSet<>();final Map<UUID,Scoreboard> scoreboards=new HashMap<>();final Map<UUID,Set<String>> scoreboardLines=new HashMap<>();boolean active,ended;int elapsed,dx,dz;long instanceCell=-1;World world;int minX,minY,minZ,maxX,maxY,maxZ;BukkitTask copyTask,countdown,boardTask,resetTask;
+        final long id;final QueueGroup one,two;final List<UUID> teamOne,teamTwo;final String kit,arena;final boolean partyMode,partyFfa;final Set<UUID> dead=new HashSet<>(),departed=new HashSet<>();final Map<UUID,Scoreboard> scoreboards=new HashMap<>();final List<Chunk> pinnedChunks=new ArrayList<>();final Map<UUID,Set<String>> scoreboardLines=new HashMap<>();boolean active,ended;int elapsed,dx,dz;long instanceCell=-1;World world;int minX,minY,minZ,maxX,maxY,maxZ;BukkitTask copyTask,countdown,boardTask,resetTask;
         Match(long id,QueueGroup one,QueueGroup two,boolean partyFfa){this.id=id;this.one=one;this.two=two;teamOne=one.players;teamTwo=two==null?List.of():two.players;kit=one.kit;arena=one.arena;partyMode=one.party;this.partyFfa=partyFfa;}
         List<UUID> all(){return concat(teamOne,teamTwo).stream().filter(id->!departed.contains(id)).toList();}boolean sameTeam(UUID a,UUID b){return !partyFfa&&(teamOne.contains(a)&&teamOne.contains(b)||teamTwo.contains(a)&&teamTwo.contains(b));}String opponentName(UUID p){if(partyFfa)return Math.max(0,(int)teamOne.stream().filter(id->!dead.contains(id)&&!departed.contains(id)&&!id.equals(p)).count())+" opponents";List<UUID> opp=teamOne.contains(p)?teamTwo:teamOne;return opp.stream().map(Bukkit::getPlayer).filter(Objects::nonNull).map(Player::getName).reduce((a,b)->a+", "+b).orElse("Opponent");}
     }
