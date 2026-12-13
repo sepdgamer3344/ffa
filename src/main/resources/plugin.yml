@@ -1,0 +1,112 @@
+name: ShivajiFFA
+version: 1.4.9
+main: dev.shivaji.ffa.FFAPlugin
+api-version: '1.21'
+author: Shivaji Pandey
+description: FFA arenas, isolated duels, queues, parties, kits, scoreboards, and regeneration.
+commands:
+  ffa:
+    description: Open the FFA arena menu or configure FFA (admin)
+    usage: /ffa [admin subcommand]
+    aliases: [freeforall]
+  totempractice:
+    description: Open the Totem Practice game
+    usage: /totempractice
+    aliases: [totem]
+  settings:
+    description: Open personal FFA settings
+    usage: /settings
+  stats:
+    description: View your FFA statistics
+    usage: /stats
+  spawn:
+    description: Return to the FFA spawn
+    usage: /spawn
+  kiteditor:
+    description: Edit your personal FFA and duel kits at spawn
+    usage: /kiteditor
+  spawnmanager:
+    description: Manage spawn protection
+    usage: /spawnmanager
+    permission: ffa.admin
+  duel:
+    description: Open the duel menu, queue, or leave a queue
+    usage: /duel [menu|queue [kit]|leave]
+  party:
+    description: Create and manage parties for free-for-all duels
+    usage: /party [menu|create|invite <player>|accept|leave|queue [kit]]
+  ffareload:
+    description: Reload ShivajiFFA and its configuration
+    usage: /ffareload
+    permission: shivajiffa.reload
+  dueladmin:
+    description: Configure duel-only arena templates, spawns, and kits
+    usage: /dueladmin [wand|create|spawn|waitspawn|clearwaitspawn|delete|kitcreate|kitdelete|kitbinder|managearena|reload|list]
+    aliases: [duelsadmin]
+permissions:
+  shivajiffa.reload:
+    description: Allows reloading the ShivajiFFA plugin
+    default: op
+  ffa.admin:
+    description: Allows configuring FFA arenas, kits, and regeneration
+    default: op
+  duel.admin:
+    description: Allows configuring duel templates, spawns, and kits
+    default: op
+  duel.party.limit.2:
+    description: Sets the party leader's maximum party size to 2 (still subject to server cap)
+    default: false
+  duel.party.limit.3:
+    description: Sets the party leader's maximum party size to 3 (still subject to server cap)
+    default: false
+  duel.party.limit.4:
+    description: Sets the party leader's maximum party size to 4 (still subject to server cap)
+    default: false
+  duel.party.limit.5:
+    description: Sets the party leader's maximum party size to 5 (still subject to server cap)
+    default: false
+  duel.party.limit.6:
+    description: Sets the party leader's maximum party size to 6 (still subject to server cap)
+    default: false
+  duel.party.limit.7:
+    description: Sets the party leader's maximum party size to 7 (still subject to server cap)
+    default: false
+  duel.party.limit.8:
+    description: Sets the party leader's maximum party size to 8 (still subject to server cap)
+    default: false
+  duel.party.limit.9:
+    description: Sets the party leader's maximum party size to 9 (still subject to server cap)
+    default: false
+  duel.party.limit.10:
+    description: Sets the party leader's maximum party size to 10 (still subject to server cap)
+    default: false
+  duel.party.limit.11:
+    description: Sets the party leader's maximum party size to 11 (still subject to server cap)
+    default: false
+  duel.party.limit.12:
+    description: Sets the party leader's maximum party size to 12 (still subject to server cap)
+    default: false
+  duel.party.limit.13:
+    description: Sets the party leader's maximum party size to 13 (still subject to server cap)
+    default: false
+  duel.party.limit.14:
+    description: Sets the party leader's maximum party size to 14 (still subject to server cap)
+    default: false
+  duel.party.limit.15:
+    description: Sets the party leader's maximum party size to 15 (still subject to server cap)
+    default: false
+  duel.party.limit.16:
+    description: Sets the party leader's maximum party size to 16 (still subject to server cap)
+    default: false
+  duel.party.limit.17:
+    description: Sets the party leader's maximum party size to 17 (still subject to server cap)
+    default: false
+  duel.party.limit.18:
+    description: Sets the party leader's maximum party size to 18 (still subject to server cap)
+    default: false
+  duel.party.limit.19:
+    description: Sets the party leader's maximum party size to 19 (still subject to server cap)
+    default: false
+  duel.party.limit.20:
+    description: Sets the party leader's maximum party size to 20 (still subject to server cap)
+    default: false
